@@ -64,6 +64,10 @@ final class History
         {
             $value = __('(unavailable option)', 'assetsyncagent');
         }
+        elseif ($kind === 'boolean' && Values::isUnresolvedBoolean($value))
+        {
+            $value = __('(invalid Yes/No value)', 'assetsyncagent');
+        }
         elseif (is_array($value))
         {
             $value = $value['label'] ?? implode(', ', $value);

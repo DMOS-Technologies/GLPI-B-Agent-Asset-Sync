@@ -24,7 +24,7 @@ function plugin_version_assetsyncagent(): array
 {
     return [
         'name' => 'DMOS AssetSync - Slave',
-        'version' => '0.0.9',
+        'version' => '0.0.10',
         'requirements' => [
             'glpi' => [
                 'min' => '11.0.0',

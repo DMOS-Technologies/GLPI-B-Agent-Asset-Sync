@@ -69,6 +69,13 @@ final class Values
             && preg_match('/\A[0-9a-f]{64}\z/', $value['unresolved_dropdown']) === 1;
     }
 
+    public static function isUnresolvedBoolean(mixed $value): bool
+    {
+        return is_array($value) && count($value) === 1
+            && is_string($value['unresolved_boolean'] ?? null)
+            && preg_match('/\A[0-9a-f]{64}\z/', $value['unresolved_boolean']) === 1;
+    }
+
     private static function kind(array $field): string
     {
         return match ($field['kind'] ?? null) {
@@ -85,6 +92,12 @@ final class Values
     {
         if ($kind === 'boolean')
         {
+            // Numeric Yes/No values already match the database's representation.
+            if ($value === 0 || $value === 1)
+            {
+                return $writing ? $value : $value === 1;
+            }
+
             $boolean = match (strtolower(trim(self::text($value)))) {
                 'yes', 'true', 'on', '1' => true,
                 'no', 'false', 'off', '0' => false,

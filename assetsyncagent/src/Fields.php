@@ -407,7 +407,7 @@ final class AssetSyncFields
         ];
     }
 
-    public function read(array $field, bool $allowUnresolvedDropdown = false): array
+    public function read(array $field, bool $allowUnresolvedDropdown = false, bool $allowUnresolvedBoolean = false): array
     {
         global $DB;
 
@@ -418,6 +418,7 @@ final class AssetSyncFields
 
         $column = $field['column'];
         $value = $this->asset->fields[$column] ?? null;
+        $row = null;
         if ($field['source'] === 'fields')
         {
             $row = $this->containerRows[$field['container']] ?? $DB->request([
@@ -465,7 +466,15 @@ final class AssetSyncFields
         }
         catch (SyncException $error)
         {
-            throw $error->forField($field)->because('GLPI B could not interpret the stored value of this field.');
+            if (!$allowUnresolvedBoolean || $field['kind'] !== 'boolean' || !isset($row['id'])
+                || $error->getMessage() !== 'invalid_field_value')
+            {
+                throw $error->forField($field)->because('GLPI B could not interpret the stored value of this field.');
+            }
+
+            // The token identifies the invalid value in this exact Fields row and column.
+            $token = hash('sha256', serialize([$field['key'], (int) $row['id'], (string) $value]));
+            $snapshot = ['kind' => 'boolean', 'value' => ['unresolved_boolean' => $token]];
         }
         $snapshot['modified_at'] = $this->lastEdit($field);
         return $snapshot;

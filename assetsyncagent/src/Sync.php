@@ -78,10 +78,7 @@ final class Sync
 
         if ($operation === 'probe')
         {
-            $allowUnresolvedDropdown = ($request['include_unresolved_dropdowns'] ?? false) === true;
-            return self::transaction(static fn() => self::probe(
-                $asset, $entity, $lookup, self::getList($request, 'fields'), $allowUnresolvedDropdown
-            ));
+            return self::transaction(static fn() => self::probe($asset, $entity, $lookup, $request));
         }
 
         // Use the scope as the lock key so equivalent serials under the DB collation share a lock.
@@ -137,8 +134,12 @@ final class Sync
         return $row === null ? null : (int) $row['id'];
     }
 
-    private static function probe(CommonDBTM $asset, int $entity, string $lookup, array $descriptors, bool $allowUnresolvedDropdown): array
+    private static function probe(CommonDBTM $asset, int $entity, string $lookup, array $request): array
     {
+        $descriptors = self::getList($request, 'fields');
+        $allowUnresolvedDropdown = ($request['include_unresolved_dropdowns'] ?? false) === true;
+        $allowUnresolvedBoolean = ($request['include_unresolved_booleans'] ?? false) === true;
+        $numericBooleans = ($request['boolean_values_as_integers'] ?? false) === true;
         $id = self::findId($lookup);
         if ($id === null)
         {
@@ -161,7 +162,13 @@ final class Sync
             $field = $fields->resolve($descriptor);
             if ($id !== null)
             {
-                $values[$descriptor['id']] = $fields->read($field, $allowUnresolvedDropdown);
+                $snapshot = $fields->read($field, $allowUnresolvedDropdown, $allowUnresolvedBoolean);
+                // Older Controllers still expect booleans. Convert only the requested wire format.
+                if ($numericBooleans && $snapshot['kind'] === 'boolean' && is_bool($snapshot['value']))
+                {
+                    $snapshot['value'] = (int) $snapshot['value'];
+                }
+                $values[$descriptor['id']] = $snapshot;
             }
         }
         if ($id === null)
@@ -174,6 +181,7 @@ final class Sync
     private static function apply(CommonDBTM $asset, int $entity, string $serial, string $lookup, array $request): array
     {
         $create = $request['create'] ?? null;
+        $numericBooleans = ($request['boolean_values_as_integers'] ?? false) === true;
         $expectedId = $request['expected_asset_id'] ?? null;
         $nativeSeeds = $request['initial_native'] ?? null;
         $mappedEntries = self::getList($request, 'values');
@@ -217,7 +225,7 @@ final class Sync
         $before = $create ? [] : $asset->fields;
         $fields = new AssetSyncFields($asset, $entity);
         $mapped = self::resolveEntries($fields, $mappedEntries, true, $create ? $serial : null);
-        $expected = self::resolveEntries($fields, $expectedEntries, false);
+        $expected = self::resolveEntries($fields, $expectedEntries, false, numericBooleans: $numericBooleans);
         $seeds = [];
         if ($create)
         {
@@ -253,7 +261,9 @@ final class Sync
             $fields->lockContainers(array_column($writes + $expected, 'field'));
             foreach ($expected as $key => $entry)
             {
-                $expectsUnresolvedDropdown = Values::isUnresolvedDropdown($entry['value']);
+                $expectedValue = $entry['value'];
+                $expectsUnresolvedDropdown = Values::isUnresolvedDropdown($expectedValue);
+                $expectsUnresolvedBoolean = Values::isUnresolvedBoolean($expectedValue);
                 if ($expectsUnresolvedDropdown)
                 {
                     $replacement = $writes[$key]['value'] ?? null;
@@ -263,9 +273,20 @@ final class Sync
                             ->because('An unavailable dropdown option requires a non-empty replacement label.');
                     }
                 }
+                if ($expectsUnresolvedBoolean)
+                {
+                    $replacement = $writes[$key]['value'] ?? null;
+                    if ($entry['field']['source'] !== 'fields' || $entry['field']['kind'] !== 'boolean'
+                        || ($replacement !== 0 && $replacement !== 1))
+                    {
+                        throw (new SyncException('invalid_field_value', 422))->forField($entry['field'])
+                            ->because('An invalid stored Yes/No value requires an explicit replacement of 0 or 1.');
+                    }
+                }
 
-                // Recheck the exact unresolved option under the same lock as the replacement.
-                if ($fields->read($entry['field'], $expectsUnresolvedDropdown)['value'] !== $entry['value'])
+                // Recheck the exact stored value under the same lock as the replacement.
+                $currentValue = $fields->read($entry['field'], $expectsUnresolvedDropdown, $expectsUnresolvedBoolean)['value'];
+                if ($currentValue !== $expectedValue)
                 {
                     throw new SyncException('asset_changed', 409);
                 }
@@ -352,8 +373,13 @@ final class Sync
             }
             if (isset($mapped[$key]))
             {
-                // The controller needs the stored label, which can be the full path of a dropdown choice.
-                $appliedValues[$entry['field']['id']] = $storedValue;
+                // Report the value verified after saving, using the same wire format as probe.
+                $appliedValue = $storedValue;
+                if ($numericBooleans && $entry['field']['kind'] === 'boolean' && is_bool($storedValue))
+                {
+                    $appliedValue = (int) $storedValue;
+                }
+                $appliedValues[$entry['field']['id']] = $appliedValue;
             }
             $previousValue = $create ? null : $expected[$key]['value'];
             if ($create || $storedValue !== $previousValue)
@@ -426,7 +452,13 @@ final class Sync
         return $list;
     }
 
-    private static function resolveEntries(AssetSyncFields $fields, array $entries, bool $write, ?string $creationSerial = null): array
+    private static function resolveEntries(
+        AssetSyncFields $fields,
+        array $entries,
+        bool $write,
+        ?string $creationSerial = null,
+        bool $numericBooleans = false
+    ): array
     {
         $resolved = [];
         foreach ($entries as $entry)
@@ -447,11 +479,22 @@ final class Sync
                 throw (new SyncException('field_read_only', 403))->forField($field)
                     ->because('The destination field is read-only for the sync account.');
             }
+            if ($write && is_array($entry['value']) && array_key_exists('unresolved_boolean', $entry['value']))
+            {
+                throw (new SyncException('invalid_field_value', 422))->forField($field)
+                    ->because('An unresolved Yes/No marker can only be used to check the existing value.');
+            }
             if (isset($resolved[$field['key']]))
             {
                 throw new SyncException('invalid_request');
             }
-            $resolved[$field['key']] = ['field' => $field, 'value' => $entry['value']];
+            $value = $entry['value'];
+            // Keep Yes/No expectations as booleans for comparison and history.
+            if ($numericBooleans && $field['kind'] === 'boolean' && ($value === 0 || $value === 1))
+            {
+                $value = (bool) $value;
+            }
+            $resolved[$field['key']] = ['field' => $field, 'value' => $value];
         }
         return $resolved;
     }
